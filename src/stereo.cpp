@@ -3521,7 +3521,8 @@ bool IsOurHotkey(int vk, bool ctrl, bool shift, bool alt)
 {
     const Hotkey* keys[] = {&g_cfg.keySepDown, &g_cfg.keySepUp, &g_cfg.keyConvDown, &g_cfg.keyConvUp, &g_cfg.keySave,
                             &g_cfg.keyToggle, &g_cfg.keyDump, &g_cfg.keyWeave, &g_cfg.keyShowValues, &g_cfg.keyAutoConv,
-                            &g_cfg.keyHunt, &g_cfg.keyHuntPrev, &g_cfg.keyHuntNext, &g_cfg.keyHuntMode};
+                            &g_cfg.keyHunt, &g_cfg.keyHuntPrev, &g_cfg.keyHuntNext, &g_cfg.keyHuntMode,
+                            &g_cfg.keyPresetCycle};
     for (const Hotkey* k : keys) {
         const bool huntNav = k == &g_cfg.keyHuntPrev || k == &g_cfg.keyHuntNext || k == &g_cfg.keyHuntMode;
         if (k->vk == vk && k->ctrl == ctrl && k->shift == shift && k->alt == alt && (!huntNav || g_hunting)) return true;
