@@ -3636,6 +3636,13 @@ void PollHotkeys(float dt)
     const bool padPresetEdge = pad.presetNext && !pPresetPad;
     pPresetPad = pad.presetNext;
     if ((keyPresetEdge || padPresetEdge) && !g_cfg.presets.empty()) {
+        if (presetIdx < 0) {   // first press: start from the preset nearest the current separation, then step on
+            float best = 1e9f;
+            for (int i = 0; i < (int)g_cfg.presets.size(); ++i) {
+                float d = std::fabs(g_cfg.presets[i].separation - g_cfg.separation);
+                if (d < best) best = d, presetIdx = i;
+            }
+        }
         presetIdx = (presetIdx + 1) % (int)g_cfg.presets.size();
         const StereoPreset& ps = g_cfg.presets[presetIdx];
         if (ps.separation > 0.0f) g_cfg.separation = std::min(200.0f, ps.separation);

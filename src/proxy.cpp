@@ -215,10 +215,22 @@ void LoadConfig()
         if (ps.separation > 0.0f || ps.convergence >= 0.0f) c.presets.push_back(ps);
     }
     // No explicit list: build a ladder around the installed separation (= the game profile's tuned value),
-    // so the cycle key steps 60..140% of the recommended depth with the profile value in the middle.
-    if (c.presets.empty() && c.separation > 0.0f)
-        for (float m : {0.6f, 0.8f, 1.0f, 1.2f, 1.4f})
-            c.presets.push_back({std::min(200.0f, c.separation * m), -1.0f});
+    // so the cycle key steps 60..140% of the recommended depth with the profile value in the middle. The ladder
+    // is written back to the ini at once: a preset picked later is saved as the separation, and a ladder rebuilt
+    // from that saved value would no longer contain the profile's value.
+    if (c.presets.empty() && c.separation > 0.0f) {
+        std::wstring list;
+        for (float m : {0.6f, 0.8f, 1.0f, 1.2f, 1.4f}) {
+            float s = std::min(200.0f, std::round(c.separation * m * 10.0f) / 10.0f);
+            c.presets.push_back({s, -1.0f});
+            wchar_t b[32];
+            swprintf_s(b, L"%ls%.1f", list.empty() ? L"" : L", ", s);
+            list += b;
+        }
+        WritePrivateProfileStringW(L"Stereo", L"presets", list.c_str(), IniPath().c_str());
+        IniWrittenByUs();
+        Log("presets: none in the ini, ladder around separation %.2f written: %ls", c.separation, list.c_str());
+    }
     c.showValues = IniInt(L"Overlay", L"show_values", c.showValues) != 0;
     c.cursor = IniInt(L"Overlay", L"cursor", c.cursor) != 0;
     c.dpiAware = IniInt(L"Display", L"dpi_aware", c.dpiAware) != 0;
