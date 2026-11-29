@@ -3374,7 +3374,7 @@ std::wstring KeyName(const Hotkey& k)
 // import it (the game may never touch a controller). Polling an empty slot is slow (it asks the driver every
 // time), so empty slots are looked at again only every 2 seconds.
 struct PadDirs {
-    bool sepUp, sepDown, convUp, convDown;
+    bool sepUp, sepDown, convUp, convDown, presetNext;
 };
 
 PadDirs PollPad()
@@ -3410,6 +3410,7 @@ PadDirs PollPad()
     d.sepDown = (buttons & XINPUT_GAMEPAD_DPAD_DOWN) != 0;
     d.convUp = (buttons & XINPUT_GAMEPAD_DPAD_RIGHT) != 0;
     d.convDown = (buttons & XINPUT_GAMEPAD_DPAD_LEFT) != 0;
+    d.presetNext = (buttons & XINPUT_GAMEPAD_A) != 0;   // L1+R1+A: cycle the recommended depth presets
     return d;
 }
 
@@ -3607,6 +3608,8 @@ void PollHotkeys(float dt)
     GetWindowThreadProcessId(GetForegroundWindow(), &pid);
     if (pid != GetCurrentProcessId()) return;
     static bool pSave, pToggle, pDump, pWeave, pShow, pHunt, pPrev, pNext, pMode, pAuto, adjusting;
+    static bool pPresetKey, pPresetPad;
+    static int presetIdx = -1;
     const bool ko = KoreanUi();
     bool changed = false;
     const PadDirs pad = g_cfg.gamepad ? PollPad() : PadDirs{};
@@ -3627,6 +3630,24 @@ void PollHotkeys(float dt)
         Log("auto convergence off (manual adjustment)");
     }
     if ((convUp || convDown) && !g_cfg.flatEnable) g_cfg.convergence *= std::pow(kConvStep, (float)(convUp - convDown)), changed = true;
+    // Preset cycle (preset_cycle key or L1+R1+A): jump to the next recommended depth. The profile's tuned
+    // value is the first preset, so this snaps back to the optimised setting and steps through the ladder.
+    const bool keyPresetEdge = Pressed(g_cfg.keyPresetCycle, pPresetKey);
+    const bool padPresetEdge = pad.presetNext && !pPresetPad;
+    pPresetPad = pad.presetNext;
+    if ((keyPresetEdge || padPresetEdge) && !g_cfg.presets.empty()) {
+        presetIdx = (presetIdx + 1) % (int)g_cfg.presets.size();
+        const StereoPreset& ps = g_cfg.presets[presetIdx];
+        if (ps.separation > 0.0f) g_cfg.separation = std::min(200.0f, ps.separation);
+        if (ps.convergence >= 0.0f) { g_cfg.convergence = ps.convergence; g_cfg.autoConvergence = false; }
+        g_paramVer++;
+        wchar_t buf[128];
+        swprintf_s(buf, ko ? L"깊이 프리셋 %d/%zu    Separation %.1f%%" : L"Depth preset %d/%zu    Separation %.1f%%",
+                   presetIdx + 1, g_cfg.presets.size(), g_cfg.separation);
+        OsdMessage(buf, 2.5);
+        if (g_cfg.showValues) UpdateStatus();
+        if (g_cfg.autoSave) SaveStereoValues();
+    }
     if (Pressed(g_cfg.keyAutoConv, pAuto)) {
         g_cfg.autoConvergence = !g_cfg.autoConvergence;
         Log("auto convergence %s", g_cfg.autoConvergence ? "on" : "off");

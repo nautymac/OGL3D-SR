@@ -14,6 +14,14 @@ struct Hotkey {
     bool ctrl = false, shift = false, alt = false;
 };
 
+// A recommended stereo setting, cycled with one key (preset_cycle). The installer writes the game
+// profile's tuned value as the first/default preset, with a small ladder around it. convergence < 0
+// leaves convergence as it is (depth-only preset).
+struct StereoPreset {
+    float separation;
+    float convergence = -1.0f;
+};
+
 // Per-shader handling, chosen in hunting mode and saved under [ShaderOverride] (program hash = mode).
 enum ShaderMode { kModeStereo = 0, kModeMono = 1, kModeSkip = 2, kModeCount };
 
@@ -82,6 +90,8 @@ struct Config {
     Hotkey keyShowValues{VK_F1, true};
     Hotkey keyAutoConv{VK_F2, true};
     Hotkey keyHunt{VK_F9, true}, keyHuntPrev{VK_F10, true}, keyHuntNext{VK_F11, true}, keyHuntMode{VK_F8, true};
+    Hotkey keyPresetCycle{VK_OEM_6, true};   // Ctrl+] (or L1+R1+A): cycle the recommended depth presets
+    std::vector<StereoPreset> presets;       // [Stereo] presets = ... (the game profile's tuned value, plus a ladder)
     bool gamepad = true;          // XInput controller: L1+R1+D-pad up/down = separation, right/left = convergence
     bool autoSave = true;         // save separation/convergence when an adjustment key (keyboard or pad) is released
     bool swallowKeys = true;      // the game does not receive the keyboard messages of our hotkeys

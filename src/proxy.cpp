@@ -198,9 +198,27 @@ void LoadConfig()
     c.keyHuntPrev = ParseKey(IniStr(L"Keys", L"hunt_prev", L""), c.keyHuntPrev);
     c.keyHuntNext = ParseKey(IniStr(L"Keys", L"hunt_next", L""), c.keyHuntNext);
     c.keyHuntMode = ParseKey(IniStr(L"Keys", L"hunt_mode", L""), c.keyHuntMode);
+    c.keyPresetCycle = ParseKey(IniStr(L"Keys", L"preset_cycle", L""), c.keyPresetCycle);
     c.gamepad = IniInt(L"Keys", L"gamepad", c.gamepad) != 0;
     c.autoSave = IniInt(L"Keys", L"auto_save", c.autoSave) != 0;
     c.swallowKeys = IniInt(L"Keys", L"swallow", c.swallowKeys) != 0;
+    // [Stereo] presets = 20, 25, 30  (or sep:conv pairs: 20:2.5, 25:3). Cycled with preset_cycle / L1+R1+A.
+    c.presets.clear();
+    for (std::wstring rest = IniStr(L"Stereo", L"presets", L""); !rest.empty(); ) {
+        size_t comma = rest.find(L',');
+        std::wstring tok = rest.substr(0, comma);
+        rest = comma == std::wstring::npos ? L"" : rest.substr(comma + 1);
+        size_t colon = tok.find(L':');
+        StereoPreset ps;
+        ps.separation = (float)_wtof(tok.substr(0, colon).c_str());
+        ps.convergence = colon == std::wstring::npos ? -1.0f : (float)_wtof(tok.substr(colon + 1).c_str());
+        if (ps.separation > 0.0f || ps.convergence >= 0.0f) c.presets.push_back(ps);
+    }
+    // No explicit list: build a ladder around the installed separation (= the game profile's tuned value),
+    // so the cycle key steps 60..140% of the recommended depth with the profile value in the middle.
+    if (c.presets.empty() && c.separation > 0.0f)
+        for (float m : {0.6f, 0.8f, 1.0f, 1.2f, 1.4f})
+            c.presets.push_back({std::min(200.0f, c.separation * m), -1.0f});
     c.showValues = IniInt(L"Overlay", L"show_values", c.showValues) != 0;
     c.cursor = IniInt(L"Overlay", L"cursor", c.cursor) != 0;
     c.dpiAware = IniInt(L"Display", L"dpi_aware", c.dpiAware) != 0;
@@ -449,20 +467,64 @@ void DescribeAddress(const void* p, char* out, size_t n)
     }
 }
 
+// An MSVC C++ exception (0xE06D7363): the thrown type's decorated name, and what() when it derives from
+// std::exception. ExceptionInformation: [0] magic, [1] thrown object, [2] ThrowInfo, [3] image base (x64,
+// where the ThrowInfo chain holds 32-bit offsets from it).
+static void DescribeCppException(const EXCEPTION_RECORD* er, char* out, size_t n)
+{
+    snprintf(out, n, "C++ exception");
+    if (er->NumberParameters < 3 || (er->ExceptionInformation[0] & 0xFFFFFFF0) != 0x19930520) return;
+    const char* obj = (const char*)er->ExceptionInformation[1];
+    const BYTE* base = er->NumberParameters >= 4 ? (const BYTE*)er->ExceptionInformation[3] : nullptr;
+    auto ptr = [&](const void* field) -> const BYTE* {   // a pointer field (x86) or an image offset (x64)
+        if (IsBadReadPtr(field, 4)) return nullptr;
+        if (base) return base + *(const DWORD*)field;
+        return *(const BYTE* const*)field;
+    };
+    const BYTE* throwInfo = (const BYTE*)er->ExceptionInformation[2];
+    if (!throwInfo) return;
+    const BYTE* types = ptr(throwInfo + 12);              // ThrowInfo.pCatchableTypeArray
+    if (!types || IsBadReadPtr(types, 4)) return;
+    int count = *(const int*)types;
+    std::string names;
+    bool stdException = false;
+    for (int i = 0; i < count && i < 6; ++i) {
+        const BYTE* ct = ptr(types + 4 + 4 * i);           // a 4-byte pointer (x86) or offset (x64) each
+        const BYTE* td = ct ? ptr(ct + 4) : nullptr;      // CatchableType.pType -> TypeDescriptor
+        const char* name = td ? (const char*)td + 2 * sizeof(void*) : nullptr;
+        if (!name || IsBadStringPtrA(name, 128)) continue;
+        names += std::string(names.empty() ? "" : ", ") + name;
+        stdException |= strcmp(name, ".?AVexception@std@@") == 0;
+    }
+    const char* what = nullptr;
+    if (stdException && obj && !IsBadReadPtr(obj + sizeof(void*), sizeof(void*))) {
+        what = *(const char* const*)(obj + sizeof(void*));   // std::exception::_Data._What
+        if (what && IsBadStringPtrA(what, 512)) what = nullptr;
+    }
+    snprintf(out, n, "C++ exception %s%s%s%s", names.c_str(), what ? " what=\"" : "", what ? what : "", what ? "\"" : "");
+}
+
 static LONG CALLBACK CrashLogger(EXCEPTION_POINTERS* ep)
 {
     DWORD code = ep->ExceptionRecord->ExceptionCode;
-    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION &&
+    const bool cpp = code == 0xE06D7363;
+    if (!cpp && code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION &&
         code != EXCEPTION_STACK_OVERFLOW && code != EXCEPTION_INT_DIVIDE_BY_ZERO && code != STATUS_HEAP_CORRUPTION &&
         code != EXCEPTION_PRIV_INSTRUCTION)
         return EXCEPTION_CONTINUE_SEARCH;
-    static LONG count;
-    if (InterlockedIncrement(&count) > 6) return EXCEPTION_CONTINUE_SEARCH;
+    static LONG count, cppCount;
+    if (InterlockedIncrement(cpp ? &cppCount : &count) > 6) return EXCEPTION_CONTINUE_SEARCH;
     char where[300];
     DescribeAddress(ep->ExceptionRecord->ExceptionAddress, where, sizeof(where));
-    ULONG_PTR op = ep->ExceptionRecord->NumberParameters >= 2 ? ep->ExceptionRecord->ExceptionInformation[0] : 0;
-    ULONG_PTR addr = ep->ExceptionRecord->NumberParameters >= 2 ? ep->ExceptionRecord->ExceptionInformation[1] : 0;
-    Log("EXCEPTION 0x%08lx at %s (op %llu, address %p)", code, where, (unsigned long long)op, (void*)addr);
+    if (cpp) {
+        char what[700];
+        DescribeCppException(ep->ExceptionRecord, what, sizeof(what));
+        Log("EXCEPTION %s, thread %lu", what, GetCurrentThreadId());
+    } else {
+        ULONG_PTR op = ep->ExceptionRecord->NumberParameters >= 2 ? ep->ExceptionRecord->ExceptionInformation[0] : 0;
+        ULONG_PTR addr = ep->ExceptionRecord->NumberParameters >= 2 ? ep->ExceptionRecord->ExceptionInformation[1] : 0;
+        Log("EXCEPTION 0x%08lx at %s (op %llu, address %p)", code, where, (unsigned long long)op, (void*)addr);
+    }
 #if defined(_M_X64)
     const ULONG_PTR* sp = (const ULONG_PTR*)ep->ContextRecord->Rsp;
 #else
