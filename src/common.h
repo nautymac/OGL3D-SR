@@ -66,7 +66,7 @@ struct Config {
     // [Debug]
     int logLevel = 1;
     std::string dumpFrames;       // comma separated frame numbers to save as BMP
-    int statsEvery = 600;         // log per-frame counters every N frames (0 = never)
+    int statsEvery = 0;         // log per-frame counters every N frames (0 = never)
     bool logCrashes = true;       // log first-chance faults with module offsets and stack
     bool flickerProbe = false;    // log frames whose eye images jump against both neighbours
     bool markBackbuffer = false;  // paint the back buffer magenta between the left-eye copy and composition
