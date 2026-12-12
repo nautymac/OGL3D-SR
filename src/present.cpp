@@ -687,33 +687,24 @@ void ScaleMouseMsg(MSG* m)
     if (!m || m->message < WM_MOUSEFIRST || m->message > WM_MOUSELAST) return;
     if (m->message == WM_MOUSEWHEEL || m->message == WM_MOUSEHWHEEL) return;   // screen coordinates
     LONG x = (short)LOWORD(m->lParam), y = (short)HIWORD(m->lParam);
+    const LONG x0 = x, y0 = y;
     ClientToGame(m->hwnd, x, y);
     m->lParam = MAKELPARAM((short)x, (short)y);
+    static int clicks = 0;
+    if (m->message == WM_LBUTTONDOWN && clicks < 3) {
+        ++clicks;
+        RECT rc = {};
+        GetClientRect(m->hwnd, &rc);
+        Log("upscale: click at %ld,%ld in the %ldx%ld window -> %ld,%ld for the game", x0, y0, rc.right, rc.bottom, x, y);
+    }
 }
 
-BOOL WINAPI Mouse_PeekMessageA(LPMSG m, HWND w, UINT a, UINT b, UINT r)
+// Mouse messages are changed as the game's window thread takes them from its queue (PeekMessage or
+// GetMessage, whichever module calls it: a SteamStub-wrapped exe hides its message loop's imports).
+LRESULT CALLBACK MouseMsgHook(int code, WPARAM wp, LPARAM lp)
 {
-    BOOL ok = PeekMessageA(m, w, a, b, r);
-    if (ok) ScaleMouseMsg(m);
-    return ok;
-}
-BOOL WINAPI Mouse_PeekMessageW(LPMSG m, HWND w, UINT a, UINT b, UINT r)
-{
-    BOOL ok = PeekMessageW(m, w, a, b, r);
-    if (ok) ScaleMouseMsg(m);
-    return ok;
-}
-BOOL WINAPI Mouse_GetMessageA(LPMSG m, HWND w, UINT a, UINT b)
-{
-    BOOL ok = GetMessageA(m, w, a, b);
-    if (ok > 0) ScaleMouseMsg(m);
-    return ok;
-}
-BOOL WINAPI Mouse_GetMessageW(LPMSG m, HWND w, UINT a, UINT b)
-{
-    BOOL ok = GetMessageW(m, w, a, b);
-    if (ok > 0) ScaleMouseMsg(m);
-    return ok;
+    if (code == HC_ACTION) ScaleMouseMsg((MSG*)lp);
+    return CallNextHookEx(nullptr, code, wp, lp);
 }
 BOOL WINAPI Mouse_GetCursorPos(LPPOINT p)
 {
@@ -741,10 +732,49 @@ BOOL WINAPI Mouse_SetCursorPos(int x, int y)
     return SetCursorPos(x, y);
 }
 
+// A game that sizes its fullscreen window to the display mode it set (SDL2: Door Kickers: Action Squad)
+// would cover only the top left 1920x1200 of the panel, since the mode change was only pretended. A
+// top-level window put at a monitor's corner with exactly the pretended mode's size is made as large
+// as the monitor instead; the game's picture is then enlarged into it like any other.
+bool CoverMonitor(int x, int y, int& cx, int& cy)
+{
+    if (!LockedToScreen() || !g_fake.active || (DWORD)cx != g_fake.w || (DWORD)cy != g_fake.h) return false;
+    MONITORINFO mi = {sizeof(mi)};
+    if (!GetMonitorInfoW(MonitorFromPoint(POINT{x, y}, MONITOR_DEFAULTTONEAREST), &mi)) return false;
+    const RECT& m = mi.rcMonitor;
+    if (x != m.left || y != m.top || (cx == m.right - m.left && cy == m.bottom - m.top)) return false;
+    static int logged = 0;
+    if (logged != cx * 65536 + cy) {
+        logged = cx * 65536 + cy;
+        Log("upscale: the game's %dx%d fullscreen window is made as large as the screen (%ldx%ld)", cx, cy,
+            m.right - m.left, m.bottom - m.top);
+    }
+    cx = m.right - m.left;
+    cy = m.bottom - m.top;
+    return true;
+}
+
+BOOL WINAPI Win_SetWindowPos(HWND w, HWND after, int x, int y, int cx, int cy, UINT flags)
+{
+    if (!(flags & (SWP_NOSIZE | SWP_NOMOVE)) && !(GetWindowLongW(w, GWL_STYLE) & WS_CHILD)) CoverMonitor(x, y, cx, cy);
+    return SetWindowPos(w, after, x, y, cx, cy, flags);
+}
+
+BOOL WINAPI Win_MoveWindow(HWND w, int x, int y, int cx, int cy, BOOL repaint)
+{
+    if (!(GetWindowLongW(w, GWL_STYLE) & WS_CHILD)) CoverMonitor(x, y, cx, cy);
+    return MoveWindow(w, x, y, cx, cy, repaint);
+}
+
 const IatHook kMouseHooks[] = {
-    {"PeekMessageA", (void*)Mouse_PeekMessageA}, {"PeekMessageW", (void*)Mouse_PeekMessageW},
-    {"GetMessageA", (void*)Mouse_GetMessageA},   {"GetMessageW", (void*)Mouse_GetMessageW},
-    {"GetCursorPos", (void*)Mouse_GetCursorPos}, {"SetCursorPos", (void*)Mouse_SetCursorPos},
+    {"GetCursorPos", (void*)Mouse_GetCursorPos},
+    {"SetCursorPos", (void*)Mouse_SetCursorPos},
+};
+
+// In every module of the game's folder, WineD3D included: it is what sizes a fullscreen window to the mode.
+const IatHook kWindowHooks[] = {
+    {"SetWindowPos", (void*)Win_SetWindowPos},
+    {"MoveWindow", (void*)Win_MoveWindow},
 };
 
 // The game's own modules, not the Direct3D-to-OpenGL files beside it (WineD3D and its loader).
@@ -814,6 +844,20 @@ void PatchSrModules()
 }   // namespace
 
 // Patches the exe and every DLL loaded from the game's folder (except this one).
+void WatchGameWindow(HWND w)
+{
+    if (!LockedToScreen() || !w) return;
+    static DWORD hookedThread = 0;
+    const DWORD tid = GetWindowThreadProcessId(GetAncestor(w, GA_ROOT), nullptr);
+    if (!tid || tid == hookedThread) return;
+    if (SetWindowsHookExW(WH_GETMESSAGE, MouseMsgHook, nullptr, tid)) {
+        hookedThread = tid;
+        Log("upscale: mouse messages of the game window's thread %lu are scaled to the game's resolution", tid);
+    } else {
+        Log("upscale: could not watch the game window's mouse messages (error %lu)", GetLastError());
+    }
+}
+
 void InstallDisplayModeHooks()
 {
     wchar_t gameDir[MAX_PATH];
@@ -834,6 +878,7 @@ void InstallDisplayModeHooks()
             GetModuleFileNameW(mods[i], path, MAX_PATH);
             if (_wcsnicmp(path, gameDir, dirLen) != 0) continue;
             int n = PatchImports(mods[i], kIatHooks, std::size(kIatHooks));
+            if (LockedToScreen()) PatchImports(mods[i], kWindowHooks, std::size(kWindowHooks));
             if (LockedToScreen() && IsGameCodeModule(path + dirLen)) {
                 int nm = PatchImports(mods[i], kMouseHooks, std::size(kMouseHooks));
                 if (nm) {

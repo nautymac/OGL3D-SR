@@ -140,6 +140,7 @@ void InstallCommandLineArgs();    // [Inject] add_args: arguments appended to th
 
 // present.cpp (upscale mode)
 void InstallDisplayModeHooks();
+void WatchGameWindow(HWND w);   // upscale: scale the mouse messages of the game window's thread
 bool PresentFrame(HWND game, GLuint sbsFbo, int eyeW, int eyeH, bool weave);
 void PresentShutdown();
 void PresentContextLost(bool current);   // the game deletes the GL context the interop objects were made in

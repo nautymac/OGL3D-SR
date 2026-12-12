@@ -3742,6 +3742,7 @@ void UpdateWindowSize(Ctx* c, HDC dc)
     static auto setThr = (SetThrCtxFn)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetThreadDpiAwarenessContext");
     HWND wnd = WindowFromDC(dc);
     if (!wnd) return;
+    WatchGameWindow(wnd);
     HANDLE prev = getWnd && setThr ? setThr(getWnd(wnd)) : nullptr;
     RECT rc{};
     BOOL ok = GetClientRect(wnd, &rc);
