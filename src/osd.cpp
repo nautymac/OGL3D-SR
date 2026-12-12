@@ -222,6 +222,16 @@ bool OverlayDraw(GLuint fbo, int vx, int vy, int vw, int vh, bool compat, GLuint
     return true;
 }
 
+// The game deleted the context the overlay objects were made in (LÖVE makes a new one when it switches
+// to fullscreen). They went with it; the next draw makes new ones in the context presenting then.
+void OverlayContextLost()
+{
+    g.tex = g.prog = g.vao = 0;
+    g.locRect = g.locTex = -1;
+    g.rendered.clear();
+    g.failed = false;
+}
+
 void OsdMessage(const std::wstring& text, double seconds)
 {
     std::lock_guard<std::mutex> lk(g.lock);

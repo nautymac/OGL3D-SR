@@ -236,6 +236,7 @@ void LoadConfig()
     c.dpiAware = IniInt(L"Display", L"dpi_aware", c.dpiAware) != 0;
     c.upscale = IniInt(L"Display", L"upscale", c.upscale) != 0;
     c.upscaleReportMode = IniInt(L"Display", L"upscale_report_mode", c.upscaleReportMode) != 0;
+    c.upscaleWindow = IniInt(L"Display", L"upscale_window", c.upscaleWindow) != 0;
     c.swapInterval = IniInt(L"Display", L"swap_interval", c.swapInterval);
     c.virtualBackbuffer = IniInt(L"Display", L"virtual_backbuffer", c.virtualBackbuffer) != 0;
     c.overrides.clear();

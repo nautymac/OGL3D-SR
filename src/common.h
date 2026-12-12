@@ -79,6 +79,7 @@ struct Config {
     bool dpiAware = true;         // make the game DPI aware so it renders at native resolution
     bool upscale = false;         // game stays DPI-unaware at its own resolution; we present natively (present.cpp)
     bool upscaleReportMode = true;   // upscale: report a blocked display mode change as the current mode
+    bool upscaleWindow = true;       // upscale: our own native-resolution window (0: Windows stretches the game's window)
     bool virtualBackbuffer = true;   // the game draws into an off-screen copy of its back buffer; the
                                      // window only ever gets finished frames
     int swapInterval = -1;        // >= 0: replaces the game's wglSwapIntervalEXT value (0 = no vsync)
@@ -141,6 +142,7 @@ void InstallCommandLineArgs();    // [Inject] add_args: arguments appended to th
 void InstallDisplayModeHooks();
 bool PresentFrame(HWND game, GLuint sbsFbo, int eyeW, int eyeH, bool weave);
 void PresentShutdown();
+void PresentContextLost(bool current);   // the game deletes the GL context the interop objects were made in
 
 // srout.cpp
 bool SrAvailable(HWND hwnd);
@@ -157,12 +159,14 @@ enum OverlayBlend { kBlendStraight, kBlendPremultiplied, kBlendInvert, kBlendOpa
 void OverlayUpload(GLuint& tex, int w, int h, const uint8_t* rgba);
 bool OverlayDraw(GLuint fbo, int vx, int vy, int vw, int vh, bool compat, GLuint tex, float x0, float y0, float x1,
                  float y1, OverlayBlend blend);
+void OverlayContextLost();   // the context the overlay objects were made in is being deleted
 
 // cursor.cpp
 void CursorPrepare(HWND wnd, int W, int H);   // per composed frame, before drawing
 bool CursorActive();                          // the cursor is drawn this frame
 void CursorRender(GLuint fbo, int vx, int vy, int vw, int vh, int W, int H, bool compat);
 void CursorHide(HWND wnd, bool hide);         // per composed frame: this output gets the cursor drawn in
+void CursorContextLost();                     // with OverlayContextLost
 
 // inject.cpp
 bool InjectVertexShader(const std::string& src, std::string& out);

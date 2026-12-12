@@ -16,6 +16,8 @@
 #include <dxgi1_2.h>
 #include <psapi.h>
 #include <algorithm>
+#include <cctype>
+#include <initializer_list>
 #include <iterator>
 #include <string>
 #include <vector>
@@ -57,6 +59,7 @@ struct PhysicalDpiScope {
 
 // WGL_NV_DX_interop2
 using DXOpenDeviceFn = HANDLE(WINAPI*)(void*);
+using DXCloseDeviceFn = BOOL(WINAPI*)(HANDLE);
 using DXRegisterObjectFn = HANDLE(WINAPI*)(HANDLE, void*, GLuint, GLenum, GLenum);
 using DXUnregisterObjectFn = BOOL(WINAPI*)(HANDLE, HANDLE);
 using DXLockObjectsFn = BOOL(WINAPI*)(HANDLE, GLint, HANDLE*);
@@ -68,6 +71,7 @@ struct InteropTex {
     GLuint gl = 0, fbo = 0;
     HANDLE handle = nullptr;
     int w = 0, h = 0;
+    bool checked = false;   // the framebuffer was complete with the texture locked
 };
 
 struct PresentState {
@@ -82,6 +86,7 @@ struct PresentState {
     InteropTex in;    // both eyes side by side at the game's resolution (SR weaver input)
     InteropTex out;   // composed layout at the window's resolution (SBS / TAB / fallback)
     DXOpenDeviceFn open = nullptr;
+    DXCloseDeviceFn close = nullptr;
     DXRegisterObjectFn reg = nullptr;
     DXUnregisterObjectFn unreg = nullptr;
     DXLockObjectsFn lock = nullptr, unlock = nullptr;
@@ -131,9 +136,28 @@ bool CreateBackBufferView()
     return SUCCEEDED(g.dev->CreateRenderTargetView(g.back, nullptr, &g.rtv));
 }
 
-// D3D11 device on the NVIDIA adapter (interop needs the GPU that runs the game's GL context).
+bool ContainsNoCase(const std::string& hay, const std::string& needle)
+{
+    if (needle.empty()) return false;
+    auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end(),
+                          [](char a, char b) { return tolower((unsigned char)a) == tolower((unsigned char)b); });
+    return it != hay.end();
+}
+
+// D3D11 device on the adapter that runs the game's GL context (interop needs the same GPU). The game's
+// context is current: its GL_VENDOR / GL_RENDERER name the GPU. The adapter of the same vendor whose
+// name the renderer string holds is taken ("NVIDIA GeForce RTX 4080 Laptop GPU/PCIe/SSE2" holds the DXGI
+// description; AMD and Intel give the same name on both sides); else the first one of that vendor. A PC
+// may have several (a mini PC: virtual display adapter, integrated Radeon, Radeon in the dock), and the
+// default adapter is not always the one the game draws on.
 bool CreateDevice()
 {
+    const char* glVendor = (const char*)R.GetString(GL_VENDOR);
+    const char* glRenderer = (const char*)R.GetString(GL_RENDERER);
+    const std::string vendor = glVendor ? glVendor : "", renderer = glRenderer ? glRenderer : "";
+    const UINT vendorId = ContainsNoCase(vendor, "nvidia") ? 0x10DE
+                          : (ContainsNoCase(vendor, "ati ") || ContainsNoCase(vendor, "amd") || ContainsNoCase(vendor, "advanced micro")) ? 0x1002
+                          : ContainsNoCase(vendor, "intel") ? 0x8086 : 0;
     HMODULE d3d = LoadLibraryW(L"d3d11.dll");
     HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
     auto createDevice = d3d ? (PFN_D3D11_CREATE_DEVICE)GetProcAddress(d3d, "D3D11CreateDevice") : nullptr;
@@ -144,13 +168,31 @@ bool CreateDevice()
     IDXGIAdapter1* chosen = nullptr;
     if (SUCCEEDED(createFactory(__uuidof(IDXGIFactory1), (void**)&f))) {
         IDXGIAdapter1* a = nullptr;
+        int best = 0;
+        std::string chosenName;
         for (UINT i = 0; f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; ++i) {
             DXGI_ADAPTER_DESC1 d{};
             a->GetDesc1(&d);
-            if (!chosen && d.VendorId == 0x10DE) chosen = a;   // NVIDIA
-            else a->Release();
+            char name[160] = {};
+            WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, name, sizeof(name) - 1, nullptr, nullptr);
+            int score = 0;
+            if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+                if (vendorId ? d.VendorId == vendorId : d.VendorId == 0x10DE) score = 1;   // (unknown GL vendor: NVIDIA, as before)
+                if (score && (ContainsNoCase(renderer, name) || ContainsNoCase(name, renderer))) score = 2;
+            }
+            if (score > best) {
+                if (chosen) chosen->Release();
+                chosen = a;
+                best = score;
+                chosenName = name;
+            } else {
+                a->Release();
+            }
         }
         f->Release();
+        Log("upscale: GL runs on \"%s\" (%s): D3D11 adapter %s%s", renderer.c_str(), vendor.c_str(),
+            chosen ? chosenName.c_str() : "not found, the default one is used",
+            best == 1 ? " (same vendor, no name match)" : "");
     }
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     HRESULT hr = createDevice(chosen, chosen ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, nullptr,
@@ -282,17 +324,32 @@ int OpenPresenter(HWND game)
         return -1;
     }
     if (!CreateDevice() || !CreateSwapChain()) return -1;
+    Log("upscale: D3D11 presentation window %dx%d at %d,%d (game renders at its own resolution)", g.w, g.h, g.x, g.y);
+    return 1;
+}
+
+// Opens the D3D11 device for the GL context that is current (again after the game replaced its context).
+bool OpenInterop()
+{
+    if (g.interop) return true;
     g.open = (DXOpenDeviceFn)R.wglGetProcAddress("wglDXOpenDeviceNV");
+    g.close = (DXCloseDeviceFn)R.wglGetProcAddress("wglDXCloseDeviceNV");
     g.reg = (DXRegisterObjectFn)R.wglGetProcAddress("wglDXRegisterObjectNV");
     g.unreg = (DXUnregisterObjectFn)R.wglGetProcAddress("wglDXUnregisterObjectNV");
     g.lock = (DXLockObjectsFn)R.wglGetProcAddress("wglDXLockObjectsNV");
     g.unlock = (DXLockObjectsFn)R.wglGetProcAddress("wglDXUnlockObjectsNV");
-    if (!g.open || !g.reg || !g.unreg || !g.lock || !g.unlock || !(g.interop = g.open(g.dev))) {
-        Log("upscale: WGL_NV_DX_interop2 unavailable");
-        return -1;
+    if (!g.open || !g.reg || !g.unreg || !g.lock || !g.unlock) {
+        Log("upscale: the GL driver has no WGL_NV_DX_interop2 (open %d register %d unregister %d lock %d unlock %d)", g.open != nullptr,
+            g.reg != nullptr, g.unreg != nullptr, g.lock != nullptr, g.unlock != nullptr);
+        return false;
     }
-    Log("upscale: D3D11 presentation window %dx%d at %d,%d (game renders at its own resolution)", g.w, g.h, g.x, g.y);
-    return 1;
+    SetLastError(0);
+    g.interop = g.open(g.dev);
+    if (!g.interop) {
+        Log("upscale: wglDXOpenDeviceNV failed (%lu): the D3D11 device is not on the GPU the game draws with?", GetLastError());
+        return false;
+    }
+    return true;
 }
 
 void ReleaseInterop(InteropTex& t)
@@ -327,11 +384,27 @@ bool EnsureInterop(InteropTex& t, int w, int h, bool srv)
         Log("upscale: wglDXRegisterObjectNV failed (%lu)", GetLastError());
         return false;
     }
-    R.GenFramebuffers(1, &t.fbo);
-    R.BindFramebuffer(GL_DRAW_FRAMEBUFFER, t.fbo);
-    R.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.gl, 0);
+    R.GenFramebuffers(1, &t.fbo);   // the texture is attached while it is locked (AttachLocked)
     t.w = w;
     t.h = h;
+    return true;
+}
+
+// With the interop objects locked: attaches the texture to its framebuffer (every frame: an interop
+// texture only has storage while it is locked, and not every driver keeps an attachment made outside the
+// lock) and, the first time, checks the framebuffer. Blits into an incomplete one do nothing and no
+// error shows: the window stayed black.
+bool AttachLocked(InteropTex& t, const char* what)
+{
+    R.BindFramebuffer(GL_DRAW_FRAMEBUFFER, t.fbo);
+    R.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.gl, 0);
+    if (t.checked) return true;
+    const GLenum st = R.CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+    if (st != GL_FRAMEBUFFER_COMPLETE) {
+        Log("upscale: the %s interop texture (%dx%d) cannot be drawn into: framebuffer status 0x%x", what, t.w, t.h, st);
+        return false;
+    }
+    t.checked = true;
     return true;
 }
 
@@ -604,6 +677,13 @@ void InstallDisplayModeHooks()
 bool PresentFrame(HWND game, GLuint sbsFbo, int eyeW, int eyeH, bool weave)
 {
     if (g.failed) return false;
+    if (!g_cfg.upscaleWindow) {
+        // Side by side for a program that weaves the screen itself (AstraDepth3D on the 3D One): no pixel-exact
+        // pattern to protect, so Windows' own stretch of the DPI-unaware game window does, with no D3D11 interop.
+        g.failed = true;
+        Log("upscale: upscale_window = 0, the game's own window is used (Windows enlarges it to the screen)");
+        return false;
+    }
     if (!g.sc) {
         const int open = OpenPresenter(game);
         if (open < 0) {
@@ -612,21 +692,34 @@ bool PresentFrame(HWND game, GLuint sbsFbo, int eyeW, int eyeH, bool weave)
         }
         if (open <= 0) return false;
     }
+    // Anything that fails from here on hides our window again: it covers the game's, which gets the frames.
+    auto fail = [](const char* why) {
+        g.failed = true;
+        Show(false);
+        Log("upscale: %s, the game's own window is used", why);
+        return false;
+    };
+    if (!OpenInterop()) return fail("no GL / D3D11 interop");
     const bool show = ShouldShow();
     Show(show);
     if (!show) return false;
     FollowGameWindow();
     // The weaver only fills an area the size of one input view, so the views are upscaled to the
     // window size here (left [0, w), right [w, 2w)) instead of being passed at the game's size.
-    if (!EnsureInterop(g.in, g.w * 2, g.h, true) || !EnsureInterop(g.out, g.w, g.h, false)) {
-        g.failed = true;
-        Log("upscale: interop textures failed, the game's own window is used");
-        return false;
-    }
+    if (!EnsureInterop(g.in, g.w * 2, g.h, true) || !EnsureInterop(g.out, g.w, g.h, false))
+        return fail("interop textures failed");
 
     // GL -> D3D11. GL rows run bottom-up and D3D rows top-down, so every blit flips vertically.
     HANDLE objs[2] = {g.in.handle, g.out.handle};
-    if (!g.lock(g.interop, 2, objs)) return false;
+    SetLastError(0);
+    if (!g.lock(g.interop, 2, objs)) {
+        Log("upscale: wglDXLockObjectsNV failed (%lu)", GetLastError());
+        return fail("the interop textures cannot be locked");
+    }
+    if (!AttachLocked(g.in, "weaver input") || !AttachLocked(g.out, "output")) {
+        g.unlock(g.interop, 2, objs);
+        return fail("the interop textures cannot be drawn into");
+    }
     R.BindFramebuffer(GL_READ_FRAMEBUFFER, sbsFbo);
     const int L0 = g_cfg.swapEyes ? eyeW : 0, R0 = g_cfg.swapEyes ? 0 : eyeW;
     if (weave) {
@@ -675,6 +768,28 @@ bool PresentFrame(HWND game, GLuint sbsFbo, int eyeW, int eyeH, bool weave)
         Log("upscale: first frame presented (each eye %dx%d -> window %dx%d, %s)", eyeW, eyeH, g.w, g.h,
             woven ? "SR woven" : "SBS");
     return true;
+}
+
+// The game deletes the GL context the interop objects were made in (WineD3D makes a new one when its
+// device is reset: Alt+Tab, a resolution change). The GL names and the interop handles went with it, and
+// in the next context the same numbers are the game's own objects. current: that context is current on
+// this thread, so the objects can still be released properly; else they are only forgotten. The D3D11
+// device, the swap chain and the window stay; the next frame opens the interop in the new context.
+void PresentContextLost(bool current)
+{
+    if (!g.interop && !g.in.tex && !g.out.tex) return;
+    for (InteropTex* t : {&g.in, &g.out}) {
+        if (current) {
+            ReleaseInterop(*t);
+        } else {
+            SafeRelease(t->srv);
+            SafeRelease(t->tex);
+            *t = InteropTex{};
+        }
+    }
+    if (current && g.interop && g.close) g.close(g.interop);
+    g.interop = nullptr;
+    Log("upscale: the game's GL context is deleted: interop textures %s, made again in the next one", current ? "released" : "forgotten");
 }
 
 void PresentShutdown()

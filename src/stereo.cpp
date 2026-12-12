@@ -5040,8 +5040,14 @@ void OnDeleteContext(HGLRC rc)
     std::lock_guard<std::recursive_mutex> lk(g_lock);
     auto it = g_ctx.find(rc);
     if (it == g_ctx.end()) return;
-    if (t_ctx == it->second) t_ctx = nullptr;
-    if (g_mainRc == rc) g_mainRc = nullptr;
+    const bool current = t_ctx == it->second;
+    if (current) t_ctx = nullptr;
+    if (g_mainRc == rc) {
+        g_mainRc = nullptr;
+        if (g_cfg.upscale) PresentContextLost(current);   // interop textures and framebuffers were made in it
+        OverlayContextLost();   // the overlay and cursor objects were made in it
+        CursorContextLost();
+    }
     for (auto f = g_flatGs.begin(); f != g_flatGs.end();) f = f->first.first == rc ? g_flatGs.erase(f) : std::next(f);
     delete it->second;
     g_ctx.erase(it);

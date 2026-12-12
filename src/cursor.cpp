@@ -291,7 +291,14 @@ void CursorRender(GLuint fbo, int vx, int vy, int vw, int vh, int W, int H, bool
     if (g.invert) OverlayDraw(fbo, vx, vy, vw, vh, compat, g.invTex, x0, y0, x1, y1, kBlendInvert);
 }
 
-// Render thread, after composing: hide = this output shows both eyes at once with the cursor drawn
+// The overlay's context was deleted (OverlayContextLost): upload the cursor again in the next one.
+void CursorContextLost()
+{
+    g.tex = g.invTex = 0;
+    g.uploaded = false;
+}
+
+// Render thread, after composing: hide =this output shows both eyes at once with the cursor drawn
 // in (else Windows' cursor is right where the game expects it: weaving, one eye only).
 void CursorHide(HWND wnd, bool hide)
 {
