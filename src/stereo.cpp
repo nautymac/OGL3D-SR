@@ -3921,9 +3921,36 @@ void GLAPIENTRY H_DeleteRenderbuffers(GLsizei n, const GLuint* ids)
     R.DeleteRenderbuffers(n, ids);
 }
 
+// upscale = 1, upscale_window = 0: the game renders at a resolution below the panel's into a window
+// of the panel's size (the game is DPI aware) and copies the finished picture into the window 1:1,
+// so it covers only a corner of it. The copy is enlarged to the whole window (aspect kept, centred).
+void StretchToWindow(Ctx* c, GLint& dx0, GLint& dy0, GLint& dx1, GLint& dy1, GLenum& filter)
+{
+    if (!g_cfg.upscale || g_cfg.upscaleWindow || !c || c->drawFb != 0 || c->winW <= 0 || c->winH <= 0) return;
+    const GLint x0 = std::min(dx0, dx1), x1 = std::max(dx0, dx1), y0 = std::min(dy0, dy1), y1 = std::max(dy0, dy1);
+    const int w = x1 - x0, h = y1 - y0;
+    if (x0 != 0 || y0 != 0 || w <= 0 || h <= 0 || (w >= c->winW && h >= c->winH)) return;
+    if (w > c->winW || h > c->winH || w * 2 < c->winW / 2) return;   // not a whole picture
+    const double s = std::min((double)c->winW / w, (double)c->winH / h);
+    const int ox = (int)((c->winW - w * s) / 2), oy = (int)((c->winH - h * s) / 2);
+    auto X = [&](GLint v) { return (GLint)(ox + v * s + 0.5); };
+    auto Y = [&](GLint v) { return (GLint)(oy + v * s + 0.5); };
+    static int logged = 0;
+    if (logged != w * 65536 + h) {
+        logged = w * 65536 + h;
+        Log("upscale: the game's %dx%d picture is enlarged to the %dx%d window", w, h, c->winW, c->winH);
+    }
+    dx0 = X(dx0);
+    dx1 = X(dx1);
+    dy0 = Y(dy0);
+    dy1 = Y(dy1);
+    filter = GL_LINEAR;
+}
+
 void GLAPIENTRY H_BlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1,
                                   GLint dy1, GLbitfield mask, GLenum filter)
 {
+    if (!(mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT))) StretchToWindow(t_ctx, dx0, dy0, dx1, dy1, filter);
     R.BlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
     Ctx* c = t_ctx;
     if (c && c->drawFb == 0) c->fb0Touched = true;

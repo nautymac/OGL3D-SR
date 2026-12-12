@@ -79,7 +79,7 @@ struct Config {
     bool dpiAware = true;         // make the game DPI aware so it renders at native resolution
     bool upscale = false;         // game stays DPI-unaware at its own resolution; we present natively (present.cpp)
     bool upscaleReportMode = true;   // upscale: report a blocked display mode change as the current mode
-    bool upscaleWindow = true;       // upscale: our own native-resolution window (0: Windows stretches the game's window)
+    bool upscaleWindow = true;       // upscale: our own native-resolution window (0: the game's own window, DPI aware; we enlarge its picture)
     bool virtualBackbuffer = true;   // the game draws into an off-screen copy of its back buffer; the
                                      // window only ever gets finished frames
     int swapInterval = -1;        // >= 0: replaces the game's wglSwapIntervalEXT value (0 = no vsync)

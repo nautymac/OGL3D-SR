@@ -16,7 +16,9 @@
 #include <dxgi1_2.h>
 #include <psapi.h>
 #include <algorithm>
+#include <cstdio>
 #include <cctype>
+#include <cmath>
 #include <initializer_list>
 #include <iterator>
 #include <string>
@@ -477,6 +479,13 @@ struct FakeMode {
     DWORD w = 0, h = 0, bpp = 0, hz = 0;
 } g_fake;
 
+// upscale_window = 0: the game's own window is the output. The game is DPI aware (dpi_aware = 1), so
+// its window covers the panel at native size, and the wrapper enlarges the game's smaller picture to
+// the window when the game copies it there (StretchToWindow in stereo.cpp). The game is offered only
+// the resolutions with the panel's shape (16:10 on a 2560x1600 panel: 1280x800, 1440x900, 1680x1050,
+// 1920x1200, 2560x1600): standard modes of the driver, so every game accepts them, and no letterbox.
+bool LockedToScreen() { return g_cfg.upscale && !g_cfg.upscaleWindow; }
+
 template <class DM>
 void RememberMode(const DM* mode)
 {
@@ -503,6 +512,51 @@ void ReportMode(DWORD modeNum, DM* mode)
     if (g_fake.hz) mode->dmDisplayFrequency = g_fake.hz;
 }
 
+// The n-th driver mode with the panel's shape and at most its size (upscale_window = 0). Index 0
+// rebuilds the list, as EnumDisplaySettings itself does.
+std::vector<DWORD> g_lockedModes;
+
+template <class DM, class Fn, class S>
+BOOL EnumLockedMode(Fn real, S dev, DWORD modeNum, DM* mode, DWORD flags)
+{
+    if (modeNum == 0 || g_lockedModes.empty()) {
+        DM cur = {};
+        cur.dmSize = sizeof(cur);
+        if (!real(dev, ENUM_REGISTRY_SETTINGS, &cur, flags)) return real(dev, modeNum, mode, flags);
+        const DWORD pw = cur.dmPelsWidth, ph = cur.dmPelsHeight;
+        g_lockedModes.clear();
+        std::string sizes;
+        DWORD lastW = 0, lastH = 0;
+        for (DWORD i = 0;; ++i) {
+            DM m = {};
+            m.dmSize = sizeof(m);
+            if (!real(dev, i, &m, flags)) break;
+            if ((unsigned long long)m.dmPelsWidth * ph != (unsigned long long)m.dmPelsHeight * pw) continue;
+            if (m.dmPelsWidth > pw || m.dmPelsHeight > ph) continue;
+            g_lockedModes.push_back(i);
+            if (m.dmPelsWidth != lastW || m.dmPelsHeight != lastH) {
+                char s[32];
+                sprintf_s(s, " %lux%lu", m.dmPelsWidth, m.dmPelsHeight);
+                if (sizes.find(s) == std::string::npos) sizes += s;
+                lastW = m.dmPelsWidth;
+                lastH = m.dmPelsHeight;
+            }
+        }
+        std::stable_sort(g_lockedModes.begin(), g_lockedModes.end(), [&](DWORD i, DWORD j) {
+            DM a = {}, b = {};
+            a.dmSize = b.dmSize = sizeof(a);
+            real(dev, i, &a, flags);
+            real(dev, j, &b, flags);
+            return a.dmPelsWidth * a.dmPelsHeight < b.dmPelsWidth * b.dmPelsHeight;
+        });
+        if (modeNum == 0)
+            Log("upscale: resolutions shown to the game (the panel's shape, %lux%lu):%s", pw, ph, sizes.c_str());
+        if (g_lockedModes.empty()) return real(dev, modeNum, mode, flags);
+    }
+    if (modeNum >= g_lockedModes.size()) return FALSE;
+    return real(dev, g_lockedModes[modeNum], mode, flags);
+}
+
 LONG WINAPI HookCdsExW(LPCWSTR dev, DEVMODEW* mode, HWND wnd, DWORD flags, LPVOID param)
 {
     RememberMode(mode);
@@ -520,6 +574,8 @@ LONG WINAPI HookCdsA(DEVMODEA* mode, DWORD flags) { return HookCdsExA(nullptr, m
 
 BOOL WINAPI HookEdsExW(LPCWSTR dev, DWORD modeNum, DEVMODEW* mode, DWORD flags)
 {
+    if (LockedToScreen() && mode && modeNum != ENUM_CURRENT_SETTINGS && modeNum != ENUM_REGISTRY_SETTINGS)
+        return EnumLockedMode(g_edsExW, dev, modeNum, mode, flags);
     BOOL ok = g_edsExW(dev, modeNum, mode, flags);
     if (ok) ReportMode(modeNum, mode);
     return ok;
@@ -527,6 +583,8 @@ BOOL WINAPI HookEdsExW(LPCWSTR dev, DWORD modeNum, DEVMODEW* mode, DWORD flags)
 
 BOOL WINAPI HookEdsExA(LPCSTR dev, DWORD modeNum, DEVMODEA* mode, DWORD flags)
 {
+    if (LockedToScreen() && mode && modeNum != ENUM_CURRENT_SETTINGS && modeNum != ENUM_REGISTRY_SETTINGS)
+        return EnumLockedMode(g_edsExA, dev, modeNum, mode, flags);
     BOOL ok = g_edsExA(dev, modeNum, mode, flags);
     if (ok) ReportMode(modeNum, mode);
     return ok;
@@ -580,6 +638,122 @@ const IatHook kIatHooks[] = {
     {"EnumDisplaySettingsExW", (void*)HookEdsExW},   {"EnumDisplaySettingsExA", (void*)HookEdsExA},
     {"EnumDisplaySettingsW", (void*)HookEdsW},       {"EnumDisplaySettingsA", (void*)HookEdsA},
 };
+
+// ---- mouse at the game's resolution (upscale_window = 0) ------------------------------------
+// The game reads mouse positions in its window, which covers the panel, but it draws at its own
+// lower resolution, which the wrapper enlarges (StretchToWindow): positions are scaled back to the
+// game's resolution, or the pointer hits things 1.33x (1920x1200 on 2560x1600) away from it.
+bool MouseScale(HWND w, double& s, double& ox, double& oy, double& cw, double& ch)
+{
+    if (!LockedToScreen() || !g_fake.active || !w) return false;
+    RECT rc;
+    if (!GetClientRect(w, &rc) || rc.right <= 0 || rc.bottom <= 0) return false;
+    cw = rc.right;
+    ch = rc.bottom;
+    if ((DWORD)rc.right == g_fake.w && (DWORD)rc.bottom == g_fake.h) return false;
+    if ((DWORD)rc.right < g_fake.w || (DWORD)rc.bottom < g_fake.h) return false;   // not enlarged
+    s = std::min(cw / g_fake.w, ch / g_fake.h);
+    ox = (cw - g_fake.w * s) / 2;
+    oy = (ch - g_fake.h * s) / 2;
+    return true;
+}
+
+void ClientToGame(HWND w, LONG& x, LONG& y)
+{
+    double s, ox, oy, cw, ch;
+    if (!MouseScale(w, s, ox, oy, cw, ch)) return;
+    x = (LONG)std::floor((x - ox) / s);
+    y = (LONG)std::floor((y - oy) / s);
+}
+
+void GameToClient(HWND w, LONG& x, LONG& y)
+{
+    double s, ox, oy, cw, ch;
+    if (!MouseScale(w, s, ox, oy, cw, ch)) return;
+    x = (LONG)(ox + x * s + 0.5);
+    y = (LONG)(oy + y * s + 0.5);
+}
+
+HWND OwnForeground()
+{
+    HWND w = GetForegroundWindow();
+    DWORD pid = 0;
+    if (w) GetWindowThreadProcessId(w, &pid);
+    return pid == GetCurrentProcessId() ? w : nullptr;
+}
+
+void ScaleMouseMsg(MSG* m)
+{
+    if (!m || m->message < WM_MOUSEFIRST || m->message > WM_MOUSELAST) return;
+    if (m->message == WM_MOUSEWHEEL || m->message == WM_MOUSEHWHEEL) return;   // screen coordinates
+    LONG x = (short)LOWORD(m->lParam), y = (short)HIWORD(m->lParam);
+    ClientToGame(m->hwnd, x, y);
+    m->lParam = MAKELPARAM((short)x, (short)y);
+}
+
+BOOL WINAPI Mouse_PeekMessageA(LPMSG m, HWND w, UINT a, UINT b, UINT r)
+{
+    BOOL ok = PeekMessageA(m, w, a, b, r);
+    if (ok) ScaleMouseMsg(m);
+    return ok;
+}
+BOOL WINAPI Mouse_PeekMessageW(LPMSG m, HWND w, UINT a, UINT b, UINT r)
+{
+    BOOL ok = PeekMessageW(m, w, a, b, r);
+    if (ok) ScaleMouseMsg(m);
+    return ok;
+}
+BOOL WINAPI Mouse_GetMessageA(LPMSG m, HWND w, UINT a, UINT b)
+{
+    BOOL ok = GetMessageA(m, w, a, b);
+    if (ok > 0) ScaleMouseMsg(m);
+    return ok;
+}
+BOOL WINAPI Mouse_GetMessageW(LPMSG m, HWND w, UINT a, UINT b)
+{
+    BOOL ok = GetMessageW(m, w, a, b);
+    if (ok > 0) ScaleMouseMsg(m);
+    return ok;
+}
+BOOL WINAPI Mouse_GetCursorPos(LPPOINT p)
+{
+    BOOL ok = GetCursorPos(p);
+    HWND w = ok ? OwnForeground() : nullptr;
+    POINT o = {0, 0};
+    if (w && ClientToScreen(w, &o)) {
+        LONG x = p->x - o.x, y = p->y - o.y;
+        ClientToGame(w, x, y);
+        p->x = o.x + x;
+        p->y = o.y + y;
+    }
+    return ok;
+}
+BOOL WINAPI Mouse_SetCursorPos(int x, int y)
+{
+    HWND w = OwnForeground();
+    POINT o = {0, 0};
+    if (w && ClientToScreen(w, &o)) {
+        LONG cx = x - o.x, cy = y - o.y;
+        GameToClient(w, cx, cy);
+        x = o.x + cx;
+        y = o.y + cy;
+    }
+    return SetCursorPos(x, y);
+}
+
+const IatHook kMouseHooks[] = {
+    {"PeekMessageA", (void*)Mouse_PeekMessageA}, {"PeekMessageW", (void*)Mouse_PeekMessageW},
+    {"GetMessageA", (void*)Mouse_GetMessageA},   {"GetMessageW", (void*)Mouse_GetMessageW},
+    {"GetCursorPos", (void*)Mouse_GetCursorPos}, {"SetCursorPos", (void*)Mouse_SetCursorPos},
+};
+
+// The game's own modules, not the Direct3D-to-OpenGL files beside it (WineD3D and its loader).
+bool IsGameCodeModule(const wchar_t* fileName)
+{
+    for (const wchar_t* p : {L"wined3d", L"d3d", L"dxgi", L"ddraw", L"version", L"winmm", L"opengl32"})
+        if (_wcsnicmp(fileName, p, wcslen(p)) == 0) return false;
+    return true;
+}
 
 // Redirects module m's user32 imports listed in hooks; returns the number patched.
 int PatchImports(HMODULE m, const IatHook* hooks, size_t hookCount)
@@ -660,6 +834,14 @@ void InstallDisplayModeHooks()
             GetModuleFileNameW(mods[i], path, MAX_PATH);
             if (_wcsnicmp(path, gameDir, dirLen) != 0) continue;
             int n = PatchImports(mods[i], kIatHooks, std::size(kIatHooks));
+            if (LockedToScreen() && IsGameCodeModule(path + dirLen)) {
+                int nm = PatchImports(mods[i], kMouseHooks, std::size(kMouseHooks));
+                if (nm) {
+                    char name[MAX_PATH];
+                    WideCharToMultiByte(CP_UTF8, 0, path + dirLen, -1, name, MAX_PATH, nullptr, nullptr);
+                    Log("upscale: mouse positions scaled to the game's resolution: %d import(s) in %s", nm, name);
+                }
+            }
             if (!n) continue;
             total += n;
             char name[MAX_PATH];
@@ -681,7 +863,7 @@ bool PresentFrame(HWND game, GLuint sbsFbo, int eyeW, int eyeH, bool weave)
         // Side by side for a program that weaves the screen itself (AstraDepth3D on the 3D One): no pixel-exact
         // pattern to protect, so Windows' own stretch of the DPI-unaware game window does, with no D3D11 interop.
         g.failed = true;
-        Log("upscale: upscale_window = 0, the game's own window is used (Windows enlarges it to the screen)");
+        Log("upscale: upscale_window = 0, the game's own window is used (DPI aware, covers the screen; the game's picture is enlarged into it)");
         return false;
     }
     if (!g.sc) {

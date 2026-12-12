@@ -616,7 +616,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
         // upscale: the game stays DPI-unaware at its own resolution (readable UI) and must not
         // switch the panel's display mode; we present at native resolution ourselves
         if (g_cfg.upscale) InstallDisplayModeHooks();
-        else if (g_cfg.dpiAware) MakeDpiAware();
+        // upscale_window = 0: the game's window covers the panel at native size and the wrapper
+        // enlarges the game's picture into it (Windows' own enlargement is blurrier)
+        if (g_cfg.dpiAware && (!g_cfg.upscale || !g_cfg.upscaleWindow)) MakeDpiAware();
     }
     return TRUE;
 }
