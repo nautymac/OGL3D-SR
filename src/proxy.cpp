@@ -159,6 +159,11 @@ void LoadConfig()
     int ss = IniInt(L"Flat", L"cache_ss", 1);
     c.cacheSS = ss == 2 || ss == 4 ? ss : 1;
     c.pixelFilter = std::clamp(IniInt(L"Flat", L"pixel_filter", 0), 0, 3);
+    c.pixelArt = IniInt(L"Flat", L"pixel_art", 0) == 1;
+    c.sceneWidth = c.pixelArt ? IniInt(L"Flat", L"scene_width", 0) : 0;
+    c.sceneHeight = c.pixelArt ? IniInt(L"Flat", L"scene_height", 0) : 0;
+    if (c.sceneWidth < 128 || c.sceneHeight < 96 || c.sceneWidth > 1280 || c.sceneHeight > 720)
+        c.sceneWidth = c.sceneHeight = 0;
     c.flatGroupByDraw = _wcsicmp(IniStr(L"Flat", L"group", L"texture").c_str(), L"draw") == 0;
     c.flatOrderCurve = IniFloat(L"Flat", L"order_curve", c.flatOrderCurve);
     c.flatOrderWeight = std::min(1.0f, std::max(0.0f, IniFloat(L"Flat", L"order_weight", c.flatOrderWeight)));
@@ -266,6 +271,7 @@ void LoadConfig()
     c.traceFrames.clear();
     for (wchar_t ch : tf) c.traceFrames += (char)(ch < 128 ? ch : '?');
     c.traceSteps = IniInt(L"Debug", L"trace_steps", c.traceSteps) != 0;
+    c.pixelCompare = IniInt(L"Debug", L"pixel_compare", 0) != 0;
     c.statsEvery = IniInt(L"Debug", L"stats_every", c.statsEvery);
     c.logCrashes = IniInt(L"Debug", L"log_crashes", c.logCrashes) != 0;
     c.flickerProbe = IniInt(L"Debug", L"flicker_probe", c.flickerProbe) != 0;

@@ -140,7 +140,10 @@ constexpr int kAttDepth = kMaxColorAttachments, kAttStencil = kMaxColorAttachmen
 
 struct CachePair {
     GLuint tex[2] = {}, fb[2] = {}, depth[2] = {};
+    GLuint nativeFb[2] = {};  // resolve detached scene textures for ordinary GL consumers
+    bool needsResolve = false;
     GLuint source = 0, originalRight = 0;
+    GLenum format = 0;
     int scale = 1;
     unsigned frame = ~0u;
 };
@@ -184,6 +187,7 @@ struct Ctx {
     bool compat = true;
     bool isMain = false;
     std::unordered_map<GLuint, FboInfo> fbo;
+    std::unordered_map<GLuint, CachePair> scenes;  // keyed by colour texture, independent of FBO reuse
     size_t cacheCount = 0;
     GLuint drawFb = 0, readFb = 0, rbBinding = 0, program = 0;
     GLuint activeUnit = 0;
@@ -302,6 +306,12 @@ struct Ctx {
     int fb0Samples = -1;      // samples of the window's back buffer (-1 = not read yet)
     GLuint sbsFbo = 0, sbsTex = 0;   // SR weaver input (both eyes side by side, full width each)
     int sbsW = 0, sbsH = 0;
+    struct {
+        GLuint program = 0, vao = 0, fb[2] = {}, tex[2] = {};
+        GLint params = -1;
+        int w = 0, h = 0;
+        bool srgb = false, failed = false, valid = false;
+    } pixel;
     // Did the game render into the back buffer since the last SwapBuffers? Some games (Broken Age)
     // swap without drawing; the back buffer then holds an old composed frame, not the left eye.
     bool fb0Touched = false;
@@ -840,6 +850,7 @@ void SetAttachment(Ctx* c, GLenum target, GLenum point, const Att& a)
 {
     FboInfo* f = BoundFbo(c, target);
     if (!f) return;
+    if (!c->scenes.empty()) ResolveScene(c, *f);
     if (f->cache.source) DropCache(c, f->cache);
     if (point == GL_DEPTH_STENCIL_ATTACHMENT) {
         f->att[kAttDepth] = a;
@@ -1826,7 +1837,7 @@ GLuint BeginCover(Ctx* c)
     return q;
 }
 
-void EndCover(Ctx* c, GLuint q)
+void EndCover(Ctx* c, GLuint q, int sceneScale = 1)
 {
     if (!q) return;
     R.EndQuery(GL_SAMPLES_PASSED);
@@ -1842,7 +1853,7 @@ void EndCover(Ctx* c, GLuint q)
         c->coverFree.push_back(q);
         return;
     }
-    c->coverPending.push_back({q, c->measureKey, g_frame, (float)w * (float)h});
+    c->coverPending.push_back({q, c->measureKey, g_frame, (float)w * (float)h * sceneScale * sceneScale});
 }
 
 template <class F>
@@ -1891,10 +1902,12 @@ void StereoDraw(F&& draw)
     EyeState st;
     CacheDraw cache(c, right, pi);
     if (!right) {
+        cache.beginEye(0);
         EyeBegin(c, 0.0f, st);
         const GLuint q = BeginCover(c);
         draw();
         EndCover(c, q);
+        cache.restoreInputs();
         g_stats.monoDraws++;
         TraceStep(c);
         return;
@@ -1904,7 +1917,7 @@ void StereoDraw(F&& draw)
     EyeBegin(c, -eye, st);
     const GLuint q = BeginCover(c);
     draw();
-    EndCover(c, q);
+    EndCover(c, q, cache.target && cache.target->nativeFb[0] ? cache.target->scale : 1);
     EyeEnd(st);
     R.BindFramebuffer(GL_DRAW_FRAMEBUFFER, right);
     SwapTextures(c, true);
@@ -1937,13 +1950,14 @@ void StereoTargetOp(F&& op, bool color = true)
         ev.clear = true;
         c->flatEvents.push_back(ev);
     }
-    if (c->drawFb && (g_cfg.cacheSS > 1 || g_cfg.pixelFilter) && Active(c) && RightFor(c, c->drawFb)) {
+    if (c->drawFb && CacheEnabled() && Active(c) && RightFor(c, c->drawFb)) {
         FboInfo& f = c->fbo[c->drawFb];
-        if (color && f.promoted) StartCache(c, f);
-        if (f.cache.frame == g_frame && f.cache.scale > 1) {
+        if (color) StartCache(c, f);
+        if (CachePair* pair = TargetCache(c, f)) {
+            if (color && pair->nativeFb[0]) pair->needsResolve = true;
             CacheViewport vp;
-            vp.scale(f.cache.scale);
-            for (GLuint fb : f.cache.fb) {
+            vp.scale(pair->scale);
+            for (GLuint fb : pair->fb) {
                 R.BindFramebuffer(GL_DRAW_FRAMEBUFFER, fb);
                 op();
             }
@@ -2969,6 +2983,8 @@ void ProbeStep(Ctx* c)
 
 bool g_weaveOff;   // Ctrl+Alt+W: show SBS instead of weaving
 
+#include "pixel_eye.h"
+
 // Returns true when the frame was presented in the upscale window (skip the game's own swap).
 bool Compose(Ctx* c, HDC dc)
 {
@@ -3018,6 +3034,11 @@ bool Compose(Ctx* c, HDC dc)
     c->fb0Touched = false;
 
     GLuint left = c->leftSrc, right = stereo ? c->rightDefFbo : c->leftSrc;
+    c->pixel.valid = g_cfg.pixelArt && g_cfg.pixelFilter > 0 && stereo && FilterPixelEyes(c);
+    if (c->pixel.valid) {
+        left = c->pixel.fb[0];
+        right = c->pixel.fb[1];
+    }
     if (g_cfg.swapEyes) std::swap(left, right);
     R.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
     R.GetIntegerv(GL_DRAW_BUFFER, &drawBuf);
@@ -3039,7 +3060,9 @@ bool Compose(Ctx* c, HDC dc)
         if (samples > 0) Log("output drawn into the window: its back buffer is multisampled (%d samples), which takes no blits", samples);
     }
     auto toWindow = [&](GLuint src, int x0, int y0, int x1, int y1) {
-        const GLuint tex = src == c->leftCopyFbo ? c->leftCopyTex : src == c->vbbFbo ? c->vbbColor : src == c->rightDefFbo ? c->rightDefColor : 0;
+        const GLuint tex = src == c->leftCopyFbo ? c->leftCopyTex : src == c->vbbFbo ? c->vbbColor :
+                           src == c->rightDefFbo ? c->rightDefColor : src == c->pixel.fb[0] ? c->pixel.tex[0] :
+                           src == c->pixel.fb[1] ? c->pixel.tex[1] : 0;
         if (c->fb0Samples <= 0 || !tex) {
             blit(src, x0, y0, x1, y1);
             return;
@@ -3252,8 +3275,10 @@ void MeasureDisparity(const std::vector<uint8_t>& L, const std::vector<uint8_t>&
 
 // Saves both eyes (from our own copies, so it works with any output mode) as a half-resolution
 // side-by-side BMP and logs the measured disparity.
-void DumpFrame(Ctx* c)
+void DumpFrame(Ctx* c, bool raw = false)
 {
+    const bool filtered = !raw && c->pixel.valid;
+    if (filtered && g_cfg.pixelCompare) DumpFrame(c, true);
     const int W = c->winW, H = c->winH;
     bool stereo = g_cfg.enable && c->rightDefFbo;
     std::vector<uint8_t> L((size_t)W * H * 4), Rt((size_t)W * H * 4);
@@ -3268,12 +3293,12 @@ void DumpFrame(Ctx* c)
     R.PixelStorei(GL_PACK_ROW_LENGTH, 0);
     R.PixelStorei(GL_PACK_SKIP_ROWS, 0);
     R.PixelStorei(GL_PACK_SKIP_PIXELS, 0);
-    R.BindFramebuffer(GL_READ_FRAMEBUFFER, LeftSrc(c));
+    R.BindFramebuffer(GL_READ_FRAMEBUFFER, filtered ? c->pixel.fb[0] : LeftSrc(c));
     R.ReadPixels(0, 0, W, H, GL_BGRA, GL_UNSIGNED_BYTE, L.data());
-    R.BindFramebuffer(GL_READ_FRAMEBUFFER, stereo ? c->rightDefFbo : LeftSrc(c));
+    R.BindFramebuffer(GL_READ_FRAMEBUFFER, filtered ? c->pixel.fb[1] : stereo ? c->rightDefFbo : LeftSrc(c));
     R.ReadPixels(0, 0, W, H, GL_BGRA, GL_UNSIGNED_BYTE, Rt.data());
     std::vector<uint8_t> srIn;   // what the SR weaver received (both eyes + overlay), when weaving
-    if (c->lastWoven && c->sbsFbo) {
+    if (!raw && c->lastWoven && c->sbsFbo) {
         srIn.resize((size_t)W * 2 * H * 4);
         R.BindFramebuffer(GL_READ_FRAMEBUFFER, c->sbsFbo);
         R.ReadPixels(0, 0, W * 2, H, GL_BGRA, GL_UNSIGNED_BYTE, srIn.data());
@@ -3301,8 +3326,9 @@ void DumpFrame(Ctx* c)
                 }
             }
     wchar_t name[64];
-    swprintf_s(name, L"OGL3D_frame%05u.bmp", g_frame);
+    swprintf_s(name, raw ? L"OGL3D_frame%05u_raw.bmp" : L"OGL3D_frame%05u.bmp", g_frame);
     WriteBmp(ModuleDir() + name, W, hh, out);
+    if (raw) return;
     if (!srIn.empty()) {   // quarter resolution of the 2W x H weaver input
         const int ow = W / 2, oh = H / 4;
         std::vector<uint8_t> small((size_t)ow * oh * 4);
@@ -3334,12 +3360,11 @@ void TraceStep(Ctx* c)
     // which pass caused it)
     GLuint fbs[2] = {RealFb(c, c->drawFb), RightFor(c, c->drawFb)};
     if (c->drawFb && c->cacheCount) {
-        const CachePair& pair = c->fbo.at(c->drawFb).cache;
-        if (pair.frame == g_frame && pair.scale > 1) {
-            fbs[0] = pair.fb[0];
-            fbs[1] = pair.fb[1];
-            W *= pair.scale;
-            H *= pair.scale;
+        if (const CachePair* pair = TargetCache(c, c->fbo.at(c->drawFb))) {
+            fbs[0] = pair->fb[0];
+            fbs[1] = pair->fb[1];
+            W *= pair->scale;
+            H *= pair->scale;
         }
     }
     const int eyes = fbs[1] ? 2 : 1;
@@ -3811,6 +3836,11 @@ void UpdateWindowSize(Ctx* c, HDC dc)
 void GLAPIENTRY H_BindFramebuffer(GLenum target, GLuint fb)
 {
     Ctx* c = t_ctx;
+    if (c && !c->scenes.empty() && c->drawFb && fb != c->drawFb && target != GL_READ_FRAMEBUFFER) {
+        std::lock_guard<std::recursive_mutex> lk(g_lock);
+        auto it = c->fbo.find(c->drawFb);
+        if (it != c->fbo.end()) ResolveScene(c, it->second);
+    }
     R.BindFramebuffer(target, c ? RealFb(c, fb) : fb);
     if (!c) return;
     if (target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER) c->drawFb = fb;
@@ -4004,7 +4034,7 @@ void GLAPIENTRY H_ActiveTexture(GLenum unit)
 
 // Applies the same call to the clone of the texture bound to target on the active unit.
 template <class F>
-void MirrorToClone(GLenum target, F&& f)
+void MirrorToClone(GLenum target, F&& f, bool samplingState = true)
 {
     Ctx* c = t_ctx;
     int slot = SlotOf(target);
@@ -4016,13 +4046,22 @@ void MirrorToClone(GLenum target, F&& f)
     if (!ti || !ti->right) return;
     R.BindTexture(target, ti->right);
     f();
+    if (samplingState && target == GL_TEXTURE_2D && !c->scenes.empty()) {
+        auto it = c->scenes.find(id);
+        if (it != c->scenes.end() && it->second.scale > 1 && it->second.originalRight == ti->right) {
+            for (GLuint texture : it->second.tex) {
+                R.BindTexture(target, texture);
+                f();
+            }
+        }
+    }
     R.BindTexture(target, id);
 }
 
 void GLAPIENTRY H_GenerateMipmap(GLenum target)
 {
     R.GenerateMipmap(target);
-    MirrorToClone(target, [&] { R.GenerateMipmap(target); });
+    MirrorToClone(target, [&] { R.GenerateMipmap(target); }, false);
     Ctx* c = t_ctx;
     int slot = SlotOf(target);
     if (!c || slot < 0) return;
@@ -4218,7 +4257,7 @@ void GLAPIENTRY H_ShaderSource(GLuint sh, GLsizei count, const GLchar* const* st
     }
     GLint type = 0;
     if (g_cfg.inject && R.GetShaderiv) R.GetShaderiv(sh, GL_SHADER_TYPE, &type);
-    if ((GLenum)type == GL_FRAGMENT_SHADER && g_cfg.flatEnable && g_cfg.pixelFilter && g_cfg.flatRule == 1) {
+    if ((GLenum)type == GL_FRAGMENT_SHADER && g_cfg.flatEnable && !g_cfg.pixelArt && g_cfg.pixelFilter && g_cfg.flatRule == 1) {
         std::string filtered;
         if (InjectPixelFilter(src, filtered)) {
             const GLchar* p = filtered.c_str();
@@ -4506,7 +4545,7 @@ void GLAPIENTRY H_LinkProgram(GLuint prog)
     std::sort(hashes.begin(), hashes.end());
     ProgInfo pi;
     pi.loc = loc;
-    if (linked && g_cfg.pixelFilter) {
+    if (linked && !g_cfg.pixelArt && g_cfg.pixelFilter) {
         pi.locPixel = R.GetUniformLocation(prog, "s3d_Pixel");
         if (pi.locPixel >= 0) pi.locSampler0 = R.GetUniformLocation(prog, "ps_sampler0");
     }
@@ -5372,6 +5411,7 @@ void WINAPI H_glDeleteTextures(GLsizei n, const GLuint* textures)
     {
         std::lock_guard<std::recursive_mutex> lk(g_lock);
         for (GLsizei i = 0; i < n; ++i) {
+            if (c && !c->scenes.empty()) DropScene(c, textures[i]);
             if (c && c->cacheCount)
                 for (auto& [fb, f] : c->fbo)
                     if (f.cache.source == textures[i]) DropCache(c, f.cache);
@@ -5399,6 +5439,7 @@ void WINAPI H_glTexImage2D(GLenum target, GLint level, GLint ifmt, GLsizei w, GL
     GLuint id = c->bound[c->activeUnit][slot];
     if (!id) return;
     std::lock_guard<std::recursive_mutex> lk(g_lock);
+    if (!c->scenes.empty()) DropScene(c, id);
     TexInfo& ti = g_tex[id];
     if (level == 0) {
         bool resized = ti.w != w || ti.h != h || ti.ifmt != (GLenum)ifmt;

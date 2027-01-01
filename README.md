@@ -68,6 +68,14 @@ All keys can be changed in `[Keys]` of `OGL3D.ini`.
 
 ## Settings
 
+### Pixel smoothing
+
+Under `[Flat]`, `pixel_art = 1` processes the two eyes independently. Only corners with matching neighbours are blended, preserving straight strokes and solid fills. Set `pixel_filter` to 0, 1, 2 or 3 for Off, Low, Medium or High. The filter also works with `enable = 0` and `[Stereo]` `ortho_depth`. It sees in-game text. The wrapper draws its overlay and cursor afterwards.
+
+Profiles with normalized scene sampling can specify `rule = order`, `cache_ss = 2` or `4`, and the exact `scene_width` and `scene_height`. Axiom Verge uses 480×270 and its sequel uses 432×240. Enlargement starts on full clears of a single colour texture. Keep 1× for unverified games, native-coordinate copies or shared depth buffers. Restart after changing scale. Door Kickers retains its dedicated shader for the packed colour and normal atlas with `pixel_art = 0`.
+
+To compare the same frame, set `pixel_compare = 1` under `[Debug]` and request a dump. While the shared filter runs, the regular BMP comes with a matching `_raw.bmp` captured just before smoothing. Both use the same internal resolution.
+
 The main options in `OGL3D.ini`. The file itself explains every option.
 
 | Option | Default | Meaning |

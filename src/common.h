@@ -53,7 +53,9 @@ struct Config {
     int flatScreenBatch = 1;      // draws from this scissor/viewport batch on stay at screen depth (0 = off)
     float flatCacheScale = 0.0f;  // offset scale inside off-screen layer caches (0 = auto: scissored part of the viewport)
     int cacheSS = 1;              // render eligible, cleared layer caches at 1x, 2x or 4x per axis
-    int pixelFilter = 0;          // smooth pixel art in the layer cache, never the woven output (0..3)
+    int pixelFilter = 0;          // 0 off, 1..3 strength
+    bool pixelArt = false;        // filter independent finished eyes, leave packed cache shaders alone
+    int sceneWidth = 0, sceneHeight = 0; // opt-in exact FBO match for reusable scene targets
     bool flatGroupByDraw = false; // order rule: every draw call is a layer (Unity), not a run of draws with the same program and textures
     float flatOrderCurve = 1.0f;  // order rule: depth = 1 - place^curve; < 1 gives the first (far) layers more depth
     float flatOrderWeight = 0.0f; // order rule: > 0: a layer's step in depth is the part of its target it covers (at least
@@ -107,6 +109,7 @@ struct Config {
     std::string dumpFrames;       // comma separated frame numbers to save as BMP
     std::string traceFrames;      // comma separated frame numbers whose draw calls are logged
     bool traceSteps = false;      // traced frames also save each draw's target as an image
+    bool pixelCompare = false;    // dump the same frame before eye filtering as well
     int statsEvery = 600;         // log per-frame counters every N frames (0 = never)
     bool logCrashes = true;       // log first-chance faults with module offsets and stack
     bool flickerProbe = false;    // log frames whose eye images jump against both neighbours
