@@ -191,6 +191,7 @@ enum : GLenum {
     GL_ACTIVE_UNIFORMS = 0x8B86,
     GL_FLOAT_MAT4 = 0x8B5C,
     GL_TEXTURE_BINDING_2D = 0x8069,
+    GL_RENDERBUFFER_BINDING = 0x8CA7,
     GL_GEOMETRY_SHADER = 0x8DD9,
     GL_CLIP_ORIGIN = 0x935C,
     GL_CLIP_DEPTH_MODE = 0x935D,
@@ -317,6 +318,7 @@ constexpr int kMaxUnits = 32;
     X(void, BlitFramebuffer, (GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0,     \
                               GLint dx1, GLint dy1, GLbitfield mask, GLenum filter))                 \
     X(void, ActiveTexture, (GLenum unit))                                                            \
+    X(void, ViewportIndexedf, (GLuint index, GLfloat x, GLfloat y, GLfloat w, GLfloat h))            \
     X(void, BindBuffer, (GLenum target, GLuint buffer))                                              \
     X(void, GenBuffers, (GLsizei n, GLuint* ids))                                                    \
     X(void, BufferData, (GLenum target, GLsizeiptr size, const void* data, GLenum usage))            \

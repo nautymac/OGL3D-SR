@@ -52,6 +52,8 @@ struct Config {
     float flatSpriteMin = -0.25f; // sprites never come nearer than this depth
     int flatScreenBatch = 1;      // draws from this scissor/viewport batch on stay at screen depth (0 = off)
     float flatCacheScale = 0.0f;  // offset scale inside off-screen layer caches (0 = auto: scissored part of the viewport)
+    int cacheSS = 1;              // render eligible, cleared layer caches at 1x, 2x or 4x per axis
+    int pixelFilter = 0;          // smooth pixel art in the layer cache, never the woven output (0..3)
     bool flatGroupByDraw = false; // order rule: every draw call is a layer (Unity), not a run of draws with the same program and textures
     float flatOrderCurve = 1.0f;  // order rule: depth = 1 - place^curve; < 1 gives the first (far) layers more depth
     float flatOrderWeight = 0.0f; // order rule: > 0: a layer's step in depth is the part of its target it covers (at least

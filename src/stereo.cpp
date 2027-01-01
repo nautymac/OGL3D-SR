@@ -109,6 +109,7 @@ struct ProgInfo {
     int mode = kModeStereo;
     bool gs = false;          // flat depth geometry shader attached ([Flat])
     GLint locF = -1, locD = -1;
+    GLint locPixel = -1, locSampler0 = -1;
     unsigned fVer = 0;
     float lastD[4] = {NAN, NAN, NAN, NAN};   // s3d_D last written
     GLint locX = -1;          // s3d_X: pixels per NDC unit the shift is rounded to ([Flat] snap_pixels)
@@ -137,7 +138,15 @@ struct Att {
 
 constexpr int kAttDepth = kMaxColorAttachments, kAttStencil = kMaxColorAttachments + 1, kAttCount = kMaxColorAttachments + 2;
 
+struct CachePair {
+    GLuint tex[2] = {}, fb[2] = {}, depth[2] = {};
+    GLuint source = 0, originalRight = 0;
+    int scale = 1;
+    unsigned frame = ~0u;
+};
+
 struct FboInfo {
+    CachePair cache;
     Att att[kAttCount];
     GLenum drawBufs[kMaxColorAttachments] = {GL_COLOR_ATTACHMENT0};
     GLsizei nDrawBufs = 1;
@@ -175,6 +184,7 @@ struct Ctx {
     bool compat = true;
     bool isMain = false;
     std::unordered_map<GLuint, FboInfo> fbo;
+    size_t cacheCount = 0;
     GLuint drawFb = 0, readFb = 0, rbBinding = 0, program = 0;
     GLuint activeUnit = 0;
     int maxUnit = 0;
@@ -823,10 +833,14 @@ uint64_t DrawTarget(Ctx* c)
     return t;
 }
 
+#include "flat_cache.h"
+#include "pixel_filter.h"
+
 void SetAttachment(Ctx* c, GLenum target, GLenum point, const Att& a)
 {
     FboInfo* f = BoundFbo(c, target);
     if (!f) return;
+    if (f->cache.source) DropCache(c, f->cache);
     if (point == GL_DEPTH_STENCIL_ATTACHMENT) {
         f->att[kAttDepth] = a;
         f->att[kAttStencil] = a;
@@ -1875,6 +1889,7 @@ void StereoDraw(F&& draw)
     }
     GLuint right = Active(c) ? RightFor(c, c->drawFb) : 0;
     EyeState st;
+    CacheDraw cache(c, right, pi);
     if (!right) {
         EyeBegin(c, 0.0f, st);
         const GLuint q = BeginCover(c);
@@ -1885,6 +1900,7 @@ void StereoDraw(F&& draw)
         return;
     }
     const float eye = mode == kModeMono ? 0.0f : 1.0f;   // mono: both eyes, no offset (screen depth)
+    cache.beginEye(0);
     EyeBegin(c, -eye, st);
     const GLuint q = BeginCover(c);
     draw();
@@ -1892,11 +1908,13 @@ void StereoDraw(F&& draw)
     EyeEnd(st);
     R.BindFramebuffer(GL_DRAW_FRAMEBUFFER, right);
     SwapTextures(c, true);
+    cache.beginEye(1);
     EyeBegin(c, eye, st);
     draw();
     EyeEnd(st);
     SwapTextures(c, false);
     R.BindFramebuffer(GL_DRAW_FRAMEBUFFER, RealFb(c, c->drawFb));
+    cache.finish();
     g_stats.stereoDraws++;
     TraceStep(c);
 }
@@ -1918,6 +1936,22 @@ void StereoTargetOp(F&& op, bool color = true)
         ev.fb = LayoutTarget(c, c->drawFb);
         ev.clear = true;
         c->flatEvents.push_back(ev);
+    }
+    if (c->drawFb && (g_cfg.cacheSS > 1 || g_cfg.pixelFilter) && Active(c) && RightFor(c, c->drawFb)) {
+        FboInfo& f = c->fbo[c->drawFb];
+        if (color && f.promoted) StartCache(c, f);
+        if (f.cache.frame == g_frame && f.cache.scale > 1) {
+            CacheViewport vp;
+            vp.scale(f.cache.scale);
+            for (GLuint fb : f.cache.fb) {
+                R.BindFramebuffer(GL_DRAW_FRAMEBUFFER, fb);
+                op();
+            }
+            R.BindFramebuffer(GL_DRAW_FRAMEBUFFER, RealFb(c, c->drawFb));
+            vp.restore();
+            g_stats.clears++;
+            return;
+        }
     }
     op();
     GLuint right = Active(c) ? RightFor(c, c->drawFb) : 0;
@@ -3298,7 +3332,16 @@ void TraceStep(Ctx* c)
     if (W <= 0 || H <= 0) return;
     // the left eye, and the right-eye copy beside it when the target has one (a fault in one eye shows
     // which pass caused it)
-    const GLuint fbs[2] = {RealFb(c, c->drawFb), RightFor(c, c->drawFb)};
+    GLuint fbs[2] = {RealFb(c, c->drawFb), RightFor(c, c->drawFb)};
+    if (c->drawFb && c->cacheCount) {
+        const CachePair& pair = c->fbo.at(c->drawFb).cache;
+        if (pair.frame == g_frame && pair.scale > 1) {
+            fbs[0] = pair.fb[0];
+            fbs[1] = pair.fb[1];
+            W *= pair.scale;
+            H *= pair.scale;
+        }
+    }
     const int eyes = fbs[1] ? 2 : 1;
     std::vector<uint8_t> px((size_t)W * H * 4 * eyes);
     GLint pack = 0, align = 4, rowLen = 0;
@@ -3781,6 +3824,7 @@ void GLAPIENTRY H_DeleteFramebuffers(GLsizei n, const GLuint* ids)
         for (GLsizei i = 0; i < n; ++i) {
             auto it = c->fbo.find(ids[i]);
             if (it == c->fbo.end()) continue;
+            DropCache(c, it->second.cache);
             if (it->second.right) R.DeleteFramebuffers(1, &it->second.right);
             c->fbo.erase(it);
             c->fbFirstColor.erase(ids[i]);   // a new framebuffer may get its name
@@ -4174,6 +4218,16 @@ void GLAPIENTRY H_ShaderSource(GLuint sh, GLsizei count, const GLchar* const* st
     }
     GLint type = 0;
     if (g_cfg.inject && R.GetShaderiv) R.GetShaderiv(sh, GL_SHADER_TYPE, &type);
+    if ((GLenum)type == GL_FRAGMENT_SHADER && g_cfg.flatEnable && g_cfg.pixelFilter && g_cfg.flatRule == 1) {
+        std::string filtered;
+        if (InjectPixelFilter(src, filtered)) {
+            const GLchar* p = filtered.c_str();
+            R.ShaderSource(sh, 1, &p, nullptr);
+            std::lock_guard<std::recursive_mutex> lk(g_lock);
+            g_injectedSrc[sh] = src;  // normal compile fallback handles unsupported shaders
+            return;
+        }
+    }
     if ((GLenum)type != GL_VERTEX_SHADER) {
         R.ShaderSource(sh, count, str, len);
         return;
@@ -4269,7 +4323,7 @@ void GLAPIENTRY H_CompileShader(GLuint sh)
     // The rewrite broke this shader: log why and fall back to the original source.
     char log[2048] = {};
     R.GetShaderInfoLog(sh, sizeof(log) - 1, nullptr, log);
-    Log("stereo rewrite of vertex shader %u failed to compile, using the original:\n%s", sh, log);
+    Log("stereo rewrite of shader %u failed to compile, using the original:\n%s", sh, log);
     g_injectFailCount++;
     const GLchar* p = original.c_str();
     R.ShaderSource(sh, 1, &p, nullptr);
@@ -4452,6 +4506,10 @@ void GLAPIENTRY H_LinkProgram(GLuint prog)
     std::sort(hashes.begin(), hashes.end());
     ProgInfo pi;
     pi.loc = loc;
+    if (linked && g_cfg.pixelFilter) {
+        pi.locPixel = R.GetUniformLocation(prog, "s3d_Pixel");
+        if (pi.locPixel >= 0) pi.locSampler0 = R.GetUniformLocation(prog, "ps_sampler0");
+    }
     pi.locQ = linked ? R.GetUniformLocation(prog, "s3d_Q") : -1;
     pi.gs = linked && gs;
     if (linked && R.GetActiveUniform) {   // sampler uniforms, for SampledUnits
@@ -5314,6 +5372,9 @@ void WINAPI H_glDeleteTextures(GLsizei n, const GLuint* textures)
     {
         std::lock_guard<std::recursive_mutex> lk(g_lock);
         for (GLsizei i = 0; i < n; ++i) {
+            if (c && c->cacheCount)
+                for (auto& [fb, f] : c->fbo)
+                    if (f.cache.source == textures[i]) DropCache(c, f.cache);
             auto it = g_tex.find(textures[i]);
             if (it != g_tex.end()) {
                 DeleteTexClone(it->second);

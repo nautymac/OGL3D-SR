@@ -156,6 +156,9 @@ void LoadConfig()
     c.flatSpriteMin = IniFloat(L"Flat", L"sprite_min", c.flatSpriteMin);
     c.flatScreenBatch = IniInt(L"Flat", L"screen_batch", c.flatScreenBatch);
     c.flatCacheScale = IniFloat(L"Flat", L"cache_scale", c.flatCacheScale);
+    int ss = IniInt(L"Flat", L"cache_ss", 1);
+    c.cacheSS = ss == 2 || ss == 4 ? ss : 1;
+    c.pixelFilter = std::clamp(IniInt(L"Flat", L"pixel_filter", 0), 0, 3);
     c.flatGroupByDraw = _wcsicmp(IniStr(L"Flat", L"group", L"texture").c_str(), L"draw") == 0;
     c.flatOrderCurve = IniFloat(L"Flat", L"order_curve", c.flatOrderCurve);
     c.flatOrderWeight = std::min(1.0f, std::max(0.0f, IniFloat(L"Flat", L"order_weight", c.flatOrderWeight)));
